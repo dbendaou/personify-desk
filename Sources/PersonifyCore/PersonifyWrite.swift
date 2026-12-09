@@ -58,6 +58,20 @@ public enum PersonifyWrite {
         return frame(type: .blind, field: UInt8(number << 4), value: Float(clamped))
     }
 
+    /// 1-based group in a blind frame, or nil when `data` is not one.
+    public static func blindGroup(of data: Data) -> Int? {
+        guard data.count >= 4,
+              data[0] == Target.blind.rawValue,
+              data[1] == operation,
+              data[3] == 0
+        else { return nil }
+        let field = data[2]
+        guard field & 0x0F == 0 else { return nil }
+        let number = Int(field >> 4)
+        guard (1...8).contains(number) else { return nil }
+        return number
+    }
+
     /// One frame per existing group. Groups outside 1...8 are skipped.
     public static func blindsClosed(percent: Double, groups: [Int]) -> [Data] {
         groups.compactMap { blindClosed(number: $0, percent: percent) }

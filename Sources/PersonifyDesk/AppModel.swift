@@ -46,8 +46,8 @@ final class AppModel {
     var lightPercent = 100.0
     var blindClosedPercent: [Int: Double] = Dictionary(uniqueKeysWithValues: (1...8).map { ($0, 0) })
     var allBlindsPercent = 0.0
-    /// 0 moves every blind. 1...8 moves that blind only.
-    var blindTarget = 0
+    /// 0 moves every group. 1...8 moves that group only. Open and Close set this back to All.
+    var blindTarget = BlindSequence.allTarget
     var hvacLabel = "Heating"
     var controllerText = ""
     var controllerMessage = "Paste a ble-room-devices JSON or XML document from the ECLYPSE REST API."
@@ -64,6 +64,8 @@ final class AppModel {
     var roomList = RoomList()
     var roomControls: [UUID: RoomControls] = [:]
     var toast: String?
+    /// Blind-sequence failure. Stays until dismissed or the next write that fully succeeds.
+    var blindNotice: String?
     var pulse = 0
     private var lastSliderFire: Date?
     var controlBusy = false
@@ -500,7 +502,22 @@ final class AppModel {
         }
     }
 
-    func log(kind _: String, deviceID _: String? = nil, message _: String, data _: [String: JSONValue] = [:]) {}
+    func log(kind: String, deviceID: String? = nil, message: String, data _: [String: JSONValue] = [:]) {
+        let device = deviceID ?? connectedDeviceID?.uuidString ?? "none"
+        let logger = DeskLog.logger(for: kind)
+        let failed = kind == "error" || kind == "disconnect"
+        if DeskLog.messageIsPublic(kind: kind) {
+            if failed {
+                logger.error("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
+            } else {
+                logger.info("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
+            }
+        } else if failed {
+            logger.error("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
+        } else {
+            logger.info("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
+        }
+    }
 
     func notePairing(_ message: String) {
         statusLine = message
@@ -515,7 +532,23 @@ final class AppModel {
         absorbLive(uuid: uuid, data: data, changed: previous != data)
     }
 
-    func logWrite(id _: String, data _: Data, note _: String) {}
+    func logWrite(id: String, data: Data, note: String) {
+        DeskLog.writeSubmit(
+            device: connectedDeviceID?.uuidString ?? "none",
+            characteristic: id,
+            data: data,
+            note: note
+        )
+    }
+
+    func logWriteResult(id: String, data: Data, error: String?) {
+        DeskLog.writeResult(
+            device: connectedDeviceID?.uuidString ?? "none",
+            characteristic: id,
+            data: data,
+            error: error
+        )
+    }
 
     func takeSnapshot() {
         session.readAllReadable(label: "Snapshot")
@@ -636,21 +669,30 @@ final class AppModel {
     func proposeAllBlinds() {
         guard let id = openedRoomID else { return }
         let controls = controls(for: id)
-        let groups = BlindReadWatch.allWriteGroups(controls.blindGroups)
         let percent = controls.allBlindsClosed ?? controls.blindDraftPercent
+        let sequence = BlindSequence.all(percent: percent, knownGroups: controls.blindGroups)
+        let numbers = sequence.frames.map { String($0.group) }.joined(separator: ",")
+        let known = controls.blindGroups?.isEmpty == false
+        log(
+            kind: "write",
+            deviceID: id.uuidString,
+            message: known
+                ? "Blind All writing groups \(numbers)."
+                : "Blind All has no group list; writing fallback group \(numbers)."
+        )
         proposeFrames(
-            PersonifyWrite.blindsClosed(percent: percent, groups: groups),
+            sequence.frames.map(\.payload),
             spacingMilliseconds: PersonifyWrite.blindSequenceSpacingMilliseconds
         )
     }
 
     /// 0 writes every known group, or group 1 before the list arrives. A positive number is that group.
     func activeBlindTarget() -> Int {
-        guard let id = openedRoomID else { return 0 }
+        guard let id = openedRoomID else { return BlindSequence.allTarget }
         let groups = controls(for: id).blindGroups
         if let groups, groups.count == 1 { return groups[0] }
-        if let groups, blindTarget != 0, groups.contains(blindTarget) { return blindTarget }
-        return 0
+        if let groups, blindTarget != BlindSequence.allTarget, groups.contains(blindTarget) { return blindTarget }
+        return BlindSequence.allTarget
     }
 
     func setFan(_ setting: FanSetting) {
@@ -820,7 +862,8 @@ final class AppModel {
         guard let device = devices[id] else { return }
         declinedPINPromptFor = nil
         if openedRoomID != id {
-            blindTarget = 0
+            blindTarget = BlindSequence.allTarget
+            blindNotice = nil
         }
         roomList.select(id.uuidString, name: device.displayName)
         saveRoomList()
@@ -1005,7 +1048,7 @@ final class AppModel {
 
     func releaseBlindSlider() {
         let target = activeBlindTarget()
-        if target == 0 {
+        if target == BlindSequence.allTarget {
             releaseSlider(number: nil, lights: false)
         } else {
             releaseSlider(number: target, lights: false)
@@ -1014,11 +1057,26 @@ final class AppModel {
 
     func setBlindQuick(_ percent: Double) {
         let target = activeBlindTarget()
-        if target == 0 {
+        if target == BlindSequence.allTarget {
             setBlindPreset(number: nil, percent: percent)
         } else {
             setBlindPreset(number: target, percent: percent)
         }
+        blindTarget = BlindSequence.targetAfterQuickAction(blindTarget)
+    }
+
+    func showBlindNotice(_ message: String) {
+        blindNotice = message
+        log(kind: "write", deviceID: openedRoomID?.uuidString, message: message)
+    }
+
+    func dismissBlindNotice() {
+        blindNotice = nil
+    }
+
+    /// A write whose every frame was accepted. Clears a blind-sequence banner.
+    func noteWriteSucceeded() {
+        blindNotice = nil
     }
 
     func chosenRoomIdentifier() -> UUID? {

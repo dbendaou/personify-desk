@@ -25,6 +25,12 @@ final class BluetoothSession: NSObject {
     private var queuedFrameID: String?
     private var queuedSpacingMilliseconds = 0
     private var writeGeneration = 0
+    /// Multi-group blind send in flight. Nil for a single frame, including lights.
+    private var blindSequence: BlindSequence?
+    /// Writes submitted and not yet completed, oldest first. One with-response
+    /// write is outstanding; the extra slot covers a replacement that starts
+    /// before the previous callback.
+    private var unmatchedWrites: [(generation: Int, data: Data)] = []
 
     private struct ReadBatch {
         var deviceID: UUID
@@ -199,13 +205,21 @@ final class BluetoothSession: NSObject {
         queuedFrames = frames
         queuedFrameID = id
         queuedSpacingMilliseconds = spacingMilliseconds
+        blindSequence = BlindSequence.multiGroup(from: frames)
         sendNextFrame(generation: writeGeneration, delayed: false)
     }
 
     private func sendNextFrame(generation: Int, delayed: Bool) {
         guard generation == writeGeneration, let id = queuedFrameID else { return }
         guard !queuedFrames.isEmpty else {
+            let summary = blindSequence?.failureSummary
+            blindSequence = nil
             queuedFrameID = nil
+            if let summary {
+                model?.showBlindNotice(summary)
+            } else {
+                model?.noteWriteSucceeded()
+            }
             readLiveCharacteristics(label: "After write")
             return
         }
@@ -216,37 +230,55 @@ final class BluetoothSession: NSObject {
                 try? await Task.sleep(for: .milliseconds(delay))
             }
             guard generation == self.writeGeneration else { return }
-            self.submitWrite(data, id: id)
+            self.submitWrite(data, id: id, generation: generation)
         }
     }
 
-    private func submitWrite(_ data: Data, id: String) {
+    private func submitWrite(_ data: Data, id: String, generation: Int) {
         guard let characteristic = characteristics[id], let peripheral = characteristic.service?.peripheral else {
             writeGeneration += 1
             queuedFrames = []
             queuedFrameID = nil
+            blindSequence = nil
             model?.statusLine = "00000004 is no longer available. Nothing further was sent."
             model?.log(kind: "write", deviceID: model?.connectedDeviceID?.uuidString, message: model?.statusLine ?? "00000004 is no longer available.")
             return
         }
+        unmatchedWrites.append((generation: generation, data: data))
         peripheral.writeValue(data, for: characteristic, type: .withResponse)
         model?.logWrite(id: characteristic.uuid.uuidString, data: data, note: "Write With Response \(Hex.encode(data, spaced: true))")
+    }
+
+    /// Single-frame failure. A multi-group blind sequence does not use this on a group refusal.
+    private func abortQueuedWrite(toast: String?) {
+        writeGeneration += 1
+        queuedFrames = []
+        queuedFrameID = nil
+        blindSequence = nil
+        model?.controlBusy = false
+        model?.applyMeasured()
+        if let toast {
+            model?.showToast(toast)
+        }
+        readLiveCharacteristics(label: "After write failed")
     }
 
     func write(_ data: Data, id: String) {
         guard let characteristic = characteristics[id], let peripheral = characteristic.service?.peripheral else { return }
         let mask = characteristic.properties.rawValue
+        let uuid = characteristic.uuid.uuidString
         if mask & 0x08 != 0 {
+            unmatchedWrites.append((generation: writeGeneration, data: data))
             peripheral.writeValue(data, for: characteristic, type: .withResponse)
-            model?.logWrite(id: id, data: data, note: "Write with response submitted.")
-            if PersonifyVendor.shortIdentifier(characteristic.uuid.uuidString) == "00000004" {
+            model?.logWrite(id: uuid, data: data, note: "Write with response submitted.")
+            if PersonifyVendor.shortIdentifier(uuid) == "00000004" {
                 model?.snapshotWhenWriteCompletes = true
                 readLiveCharacteristics(label: "After write submitted")
             }
         } else if mask & 0x04 != 0 {
             peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
-            model?.logWrite(id: id, data: data, note: "Write without response submitted.")
-            if PersonifyVendor.shortIdentifier(characteristic.uuid.uuidString) == "00000004" {
+            model?.logWrite(id: uuid, data: data, note: "Write without response submitted.")
+            if PersonifyVendor.shortIdentifier(uuid) == "00000004" {
                 readLiveCharacteristics(label: "After write")
             }
         } else {
@@ -330,6 +362,11 @@ final class BluetoothSession: NSObject {
         bulkInFlight = nil
         descriptorsStarted = false
         blindReadArmed = false
+        writeGeneration += 1
+        queuedFrames = []
+        queuedFrameID = nil
+        blindSequence = nil
+        unmatchedWrites = []
         bridge?.stop()
         bridge = nil
     }
@@ -688,31 +725,50 @@ extension BluetoothSession: CBPeripheralDelegate {
         let message = error.map(Self.describe) ?? "Write completed."
         let authentication = error.map { Self.isAuthentication($0) } ?? false
         MainActor.assumeIsolated {
+            let finished = self.unmatchedWrites.isEmpty ? nil : self.unmatchedWrites.removeFirst()
+            if let finished {
+                self.model?.logWriteResult(
+                    id: characteristic.uuid.uuidString,
+                    data: finished.data,
+                    error: error == nil ? nil : message
+                )
+            } else {
+                self.model?.log(
+                    kind: "write",
+                    deviceID: self.model?.connectedDeviceID?.uuidString,
+                    message: message,
+                    data: ["characteristic": .string(characteristic.uuid.uuidString)]
+                )
+            }
             guard let id = self.identifier(for: characteristic) else { return }
             self.model?.updateCharacteristic(id) { node in
                 node.status = message
             }
-            self.model?.log(kind: "write", deviceID: self.model?.connectedDeviceID?.uuidString, message: message, data: ["characteristic": .string(characteristic.uuid.uuidString)])
-            if self.queuedFrameID != nil {
-                if error != nil {
-                    self.writeGeneration += 1
-                    self.queuedFrames = []
-                    self.queuedFrameID = nil
-                    self.model?.controlBusy = false
-                    self.model?.applyMeasured()
-                    if authentication {
-                        self.model?.pairingFailed(peripheral.identifier)
-                    } else {
-                        self.model?.showToast(message)
-                    }
-                    self.readLiveCharacteristics(label: "After write failed")
-                } else {
-                    self.sendNextFrame(generation: self.writeGeneration, delayed: true)
+            let matchesQueue = finished?.generation == self.writeGeneration && self.queuedFrameID != nil
+            guard matchesQueue else {
+                if self.model?.snapshotWhenWriteCompletes == true {
+                    self.model?.snapshotWhenWriteCompletes = false
+                    self.readLiveCharacteristics(label: "After write completed")
                 }
-            } else if self.model?.snapshotWhenWriteCompletes == true {
-                self.model?.snapshotWhenWriteCompletes = false
-                self.readLiveCharacteristics(label: "After write completed")
+                return
             }
+            if authentication {
+                self.abortQueuedWrite(toast: nil)
+                self.model?.pairingFailed(peripheral.identifier)
+                return
+            }
+            if var sequence = self.blindSequence {
+                let step = sequence.record(error == nil ? .sent : .refused)
+                self.blindSequence = sequence
+                if case .stop = step {
+                    self.abortQueuedWrite(toast: error == nil ? nil : message)
+                    return
+                }
+            } else if error != nil {
+                self.abortQueuedWrite(toast: message)
+                return
+            }
+            self.sendNextFrame(generation: self.writeGeneration, delayed: true)
         }
     }
 

@@ -428,7 +428,7 @@ private struct BlindsCard: View {
             )
             if !chips.isEmpty {
                 HStack(spacing: 6) {
-                    blindPill("All", target: 0)
+                    blindPill("All", target: BlindSequence.allTarget)
                     ForEach(chips, id: \.self) { number in
                         blindPill("Group \(number)", target: number)
                     }
@@ -443,6 +443,25 @@ private struct BlindsCard: View {
             HStack(spacing: 12) {
                 wideButton("Open", symbol: "chevron.up") { model.setBlindQuick(0) }
                 wideButton("Close", symbol: "chevron.down") { model.setBlindQuick(100) }
+            }
+            if let notice = model.blindNotice {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(notice)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        model.dismissBlindNotice()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
+                    .accessibilityLabel("Dismiss blind status")
+                }
             }
         }
         .padding(16)
