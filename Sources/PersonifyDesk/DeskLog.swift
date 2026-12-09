@@ -43,7 +43,7 @@ enum DeskLog {
     static func writeSubmit(device: String, characteristic: String, data: Data, note: String) {
         let group = groupText(data)
         let payload = Hex.encode(data)
-        write.info("write submit device=\(device, privacy: .public) characteristic=\(characteristic, privacy: .public) group=\(group, privacy: .public) payload=\(payload, privacy: .public) \(note, privacy: .public)")
+        write.notice("write submit device=\(device, privacy: .public) characteristic=\(characteristic, privacy: .public) group=\(group, privacy: .public) payload=\(payload, privacy: .public) \(note, privacy: .public)")
     }
 
     static func writeResult(device: String, characteristic: String, data: Data, error: String?) {
@@ -52,7 +52,7 @@ enum DeskLog {
         if let error {
             write.error("write failed device=\(device, privacy: .public) characteristic=\(characteristic, privacy: .public) group=\(group, privacy: .public) payload=\(payload, privacy: .public) error=\(error, privacy: .public)")
         } else {
-            write.info("write ok device=\(device, privacy: .public) characteristic=\(characteristic, privacy: .public) group=\(group, privacy: .public) payload=\(payload, privacy: .public)")
+            write.notice("write ok device=\(device, privacy: .public) characteristic=\(characteristic, privacy: .public) group=\(group, privacy: .public) payload=\(payload, privacy: .public)")
         }
     }
 

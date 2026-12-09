@@ -505,15 +505,22 @@ final class AppModel {
     func log(kind: String, deviceID: String? = nil, message: String, data _: [String: JSONValue] = [:]) {
         let device = deviceID ?? connectedDeviceID?.uuidString ?? "none"
         let logger = DeskLog.logger(for: kind)
-        let failed = kind == "error" || kind == "disconnect"
-        if DeskLog.messageIsPublic(kind: kind) {
-            if failed {
+        let isPublic = DeskLog.messageIsPublic(kind: kind)
+        if kind == "error" || kind == "disconnect" {
+            if isPublic {
                 logger.error("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
             } else {
-                logger.info("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
+                logger.error("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
             }
-        } else if failed {
-            logger.error("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
+        } else if kind == "write" {
+            // Default level, so `log stream` shows the frame without `--level info`.
+            if isPublic {
+                logger.notice("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
+            } else {
+                logger.notice("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
+            }
+        } else if isPublic {
+            logger.info("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .public)")
         } else {
             logger.info("kind=\(kind, privacy: .public) device=\(device, privacy: .public) \(message, privacy: .private)")
         }
