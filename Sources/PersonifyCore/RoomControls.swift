@@ -96,17 +96,22 @@ public enum RoomControlBook {
             controls.hasLiveRead = true
             let readings = LiveRoomReading.blindClosed(data)
             let groups = LiveRoomReading.blindGroups(data)
+            // The list is this read only. A later payload replaces it, including
+            // groups the new bytes do not mention.
             controls.blindGroups = groups
+            var measured: [Int: Double] = [:]
             let present = Set(groups)
             for (index, value) in readings.enumerated() {
                 let number = index + 1
                 if let value, present.contains(number) {
-                    controls.measuredBlinds[number] = value
-                    if !controlBusy { controls.blindsClosed[number] = value }
-                } else {
-                    controls.measuredBlinds.removeValue(forKey: number)
-                    if !controlBusy { controls.blindsClosed.removeValue(forKey: number) }
+                    measured[number] = value
                 }
+            }
+            controls.measuredBlinds = measured
+            if controlBusy {
+                controls.blindsClosed = controls.blindsClosed.filter { present.contains($0.key) }
+            } else {
+                controls.blindsClosed = measured
             }
             return (controls, nil)
         default:

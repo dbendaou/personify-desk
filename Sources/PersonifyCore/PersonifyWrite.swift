@@ -52,10 +52,23 @@ public enum PersonifyWrite {
     }
 
     /// Closed percent for group `number` in 1...8. Field nibble is the 1-based group index (`number << 4`).
+    ///
+    /// The float is little-endian. Captured checks: 3% is `00 00 40 40`, 38% is `00 00 18 42`,
+    /// and 0% is `00 00 00 00`. A write of 0 is acked and ignored; Open uses `quickClosedPercent`.
     public static func blindClosed(number: Int, percent: Double) -> Data? {
         guard (1...8).contains(number) else { return nil }
         let clamped = min(100, max(0, percent))
         return frame(type: .blind, field: UInt8(number << 4), value: Float(clamped))
+    }
+
+    /// Fully open is stored as 0% closed, but this controller ignores a write of 0.
+    /// Open therefore commands 1% closed. 100% is an ordinary float (same family as 3% and 38%),
+    /// so Close stays 100.
+    public static let openClosedPercent: Double = 1
+
+    public static func quickClosedPercent(_ requested: Double) -> Double {
+        if requested <= 0 { return openClosedPercent }
+        return min(100, max(0, requested))
     }
 
     /// 1-based group in a blind frame, or nil when `data` is not one.

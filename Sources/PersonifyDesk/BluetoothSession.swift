@@ -11,7 +11,15 @@ final class BluetoothSession: NSObject {
     private var characteristics: [String: CBCharacteristic] = [:]
     private var idByObject: [ObjectIdentifier: String] = [:]
     private var bridge: PDSPairingBridge?
-    private var lastDisconnect: (UUID, TimeInterval, String)?
+    private struct DisconnectNote {
+        var id: UUID
+        var time: TimeInterval
+        var message: String
+        var systemReconnecting: Bool
+    }
+
+    private var lastDisconnect: DisconnectNote?
+    private var lastDropAt: [UUID: TimeInterval] = [:]
     private var readBatch: ReadBatch?
     /// Services still waiting for characteristic discovery, most useful first.
     private var serviceOrder: [String] = []
@@ -67,6 +75,15 @@ final class BluetoothSession: NSObject {
         model?.scanning = false
         model?.statusLine = "Scan stopped."
         model?.log(kind: "scan", message: "Scan stopped.")
+    }
+
+    func knowsPeripheral(_ id: UUID) -> Bool {
+        peripherals[id] != nil
+    }
+
+    func knowsWritableCharacteristic(_ id: String) -> Bool {
+        guard let characteristic = characteristics[id] else { return false }
+        return characteristic.service?.peripheral != nil
     }
 
     func connect(id: UUID, pin: String?) {
@@ -236,12 +253,14 @@ final class BluetoothSession: NSObject {
 
     private func submitWrite(_ data: Data, id: String, generation: Int) {
         guard let characteristic = characteristics[id], let peripheral = characteristic.service?.peripheral else {
+            let pending = [data] + queuedFrames
+            let spacing = queuedSpacingMilliseconds
             writeGeneration += 1
             queuedFrames = []
             queuedFrameID = nil
             blindSequence = nil
-            model?.statusLine = "00000004 is no longer available. Nothing further was sent."
-            model?.log(kind: "write", deviceID: model?.connectedDeviceID?.uuidString, message: model?.statusLine ?? "00000004 is no longer available.")
+            model?.log(kind: "write", deviceID: model?.connectedDeviceID?.uuidString, message: "00000004 is no longer available. Reconnecting to send.")
+            model?.recoverUnsentWrite(pending, spacingMilliseconds: spacing)
             return
         }
         unmatchedWrites.append((generation: generation, data: data))
@@ -352,7 +371,9 @@ final class BluetoothSession: NSObject {
         )
     }
 
-    fileprivate func resetLink() {
+    fileprivate func resetLink(for id: UUID) {
+        let leftover = queuedFrames
+        let spacing = queuedSpacingMilliseconds
         characteristics.removeAll()
         idByObject.removeAll()
         serviceOrder = []
@@ -369,6 +390,10 @@ final class BluetoothSession: NSObject {
         unmatchedWrites = []
         bridge?.stop()
         bridge = nil
+        model?.applyTransportReset(for: id)
+        if !leftover.isEmpty {
+            model?.holdForReconnect(leftover, spacingMilliseconds: spacing, room: id)
+        }
     }
 
     private static func advertisement(from dictionary: [String: Any], fallbackName: String?) -> Advertisement {
@@ -507,7 +532,7 @@ extension BluetoothSession: CBCentralManagerDelegate {
         nonisolated(unsafe) let peripheral = peripheral
         let message = Self.disconnectSummary(error)
         MainActor.assumeIsolated {
-            self.noteDisconnect(peripheral.identifier, message: message)
+            self.noteDisconnect(peripheral.identifier, message: message, systemReconnecting: false)
         }
     }
 
@@ -521,19 +546,27 @@ extension BluetoothSession: CBCentralManagerDelegate {
         nonisolated(unsafe) let peripheral = peripheral
         let message = Self.disconnectSummary(error, reconnecting: isReconnecting)
         MainActor.assumeIsolated {
-            self.noteDisconnect(peripheral.identifier, message: message)
+            self.noteDisconnect(peripheral.identifier, message: message, systemReconnecting: isReconnecting)
         }
     }
 
-    private func noteDisconnect(_ id: UUID, message: String) {
+    private func noteDisconnect(_ id: UUID, message: String, systemReconnecting: Bool) {
         let now = Date().timeIntervalSince1970
-        if let last = lastDisconnect, last.0 == id, now - last.1 < 0.5 {
-            if message.contains("code "), !last.2.contains("code ") {
+        if let last = lastDisconnect, last.id == id, now - last.time < 0.5 {
+            if systemReconnecting, !last.systemReconnecting {
+                model?.markSystemReconnecting(id, message: message)
+            } else if !systemReconnecting, last.systemReconnecting {
+                model?.markDisconnected(id, message: message)
+            } else if message.contains("code "), !last.message.contains("code ") {
                 model?.log(kind: "disconnect", deviceID: id.uuidString, message: message)
             }
             return
         }
-        lastDisconnect = (id, now, message)
+        if let previous = lastDropAt[id] {
+            model?.noteDisconnectGap(id, seconds: now - previous)
+        }
+        lastDropAt[id] = now
+        lastDisconnect = DisconnectNote(id: id, time: now, message: message, systemReconnecting: systemReconnecting)
         if let batch = readBatch, batch.deviceID == id, !batch.outstanding.isEmpty {
             model?.log(
                 kind: "read-request",
@@ -542,8 +575,12 @@ extension BluetoothSession: CBCentralManagerDelegate {
             )
         }
         readBatch = nil
-        resetLink()
-        model?.markDisconnected(id, message: message)
+        resetLink(for: id)
+        if systemReconnecting {
+            model?.markSystemReconnecting(id, message: message)
+        } else {
+            model?.markDisconnected(id, message: message)
+        }
     }
 
     nonisolated private static func disconnectSummary(_ error: Error?, reconnecting: Bool = false) -> String {
@@ -623,6 +660,7 @@ extension BluetoothSession: CBPeripheralDelegate {
                 deviceID: peripheral.identifier.uuidString,
                 message: "Discovered \(peripheral.services?.count ?? 0) services."
             )
+            self.model?.noteServicesReady()
             self.beginExploration(of: peripheral)
         }
     }
@@ -669,6 +707,7 @@ extension BluetoothSession: CBPeripheralDelegate {
                     break
                 }
             }
+            self.model?.noteWritePath()
             self.model?.flushDeferredWrite()
             self.exploreNext(on: peripheral)
         }

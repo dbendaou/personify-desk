@@ -16,6 +16,7 @@ final class AppModel {
     var staleRoomError: String?
     var deferredFrames: [Data] = []
     var deferredSpacing = 0
+    var deferredRoomID: UUID?
     var phase: BluetoothPhase = .starting
     var scanning = false
     var devices: [UUID: DiscoveredDevice] = [:]
@@ -411,6 +412,7 @@ final class AppModel {
         blindWatch = .idle
         statusLine = "Connected to \(deviceName(id))."
         log(kind: "connected", deviceID: id.uuidString, message: statusLine)
+        DeskLog.link("state=connected device=\(id.uuidString)")
     }
 
     /// The 00020003 read has been submitted. The timer starts here, not at connect,
@@ -471,8 +473,10 @@ final class AppModel {
         connectingDeviceID = nil
         devices[id]?.link = .failed(message)
         staleRoomError = message
+        let hadDeferred = !deferredFrames.isEmpty
         deferredFrames = []
         deferredSpacing = 0
+        deferredRoomID = nil
         statusLine = message
         log(kind: "error", deviceID: id.uuidString, message: message)
         resetControls(for: id)
@@ -480,6 +484,100 @@ final class AppModel {
             pairingFailed(id)
         } else {
             showToast(message)
+        }
+        if hadDeferred {
+            showBlindNotice(LinkRecovery.droppedBeforeSend)
+        }
+    }
+
+    /// GATT cache for this peripheral is gone. A connect already started to another room is left alone.
+    func applyTransportReset(for id: UUID) {
+        if connectedDeviceID == id { connectedDeviceID = nil }
+        if connectingDeviceID == id { connectingDeviceID = nil }
+        services = []
+        noteWriteCharacteristic(present: false, device: id.uuidString)
+        DeskLog.link("state=transport-reset device=\(id.uuidString)")
+    }
+
+    func markSystemReconnecting(_ id: UUID, message: String) {
+        if connectedDeviceID == id { connectedDeviceID = nil }
+        connectingDeviceID = id
+        services = []
+        devices[id]?.link = .connecting
+        statusLine = "Reconnecting to \(deviceName(id))."
+        log(kind: "disconnect", deviceID: id.uuidString, message: message)
+        DeskLog.link("state=system-reconnecting device=\(id.uuidString)")
+        noteWriteCharacteristic(present: false, device: id.uuidString)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(8))
+            guard self.connectedDeviceID == nil, self.connectingDeviceID == id else { return }
+            self.connectingDeviceID = nil
+            self.devices[id]?.link = .idle
+            self.scheduleReconnect()
+        }
+    }
+
+    func noteDisconnectGap(_ id: UUID, seconds: TimeInterval) {
+        DeskLog.link("state=disconnect-gap device=\(id.uuidString) seconds=\(String(format: "%.1f", seconds))")
+    }
+
+    func noteServicesReady() {
+        let device = connectedDeviceID?.uuidString ?? openedRoomID?.uuidString ?? "none"
+        DeskLog.link("state=services-ready device=\(device) services=\(services.count)")
+        noteWritePath()
+    }
+
+    func noteWritePath() {
+        let device = connectedDeviceID?.uuidString ?? openedRoomID?.uuidString ?? "none"
+        noteWriteCharacteristic(present: writeCharacteristic != nil, device: device)
+    }
+
+    private var loggedWritePresent: Bool?
+
+    func noteWriteCharacteristic(present: Bool, device: String) {
+        guard loggedWritePresent != present else { return }
+        loggedWritePresent = present
+        DeskLog.link("state=write-characteristic \(present ? "present" : "absent") device=\(device)")
+    }
+
+    func holdForReconnect(_ frames: [Data], spacingMilliseconds: Int, room: UUID) {
+        guard !frames.isEmpty, deferredFrames.isEmpty else { return }
+        deferredFrames = frames
+        deferredSpacing = spacingMilliseconds
+        deferredRoomID = room
+    }
+
+    func recoverUnsentWrite(_ frames: [Data], spacingMilliseconds: Int) {
+        let room = openedRoomID ?? connectedDeviceID
+        if let room {
+            applyTransportReset(for: room)
+        }
+        controlBusy = false
+        guard !frames.isEmpty else { return }
+        switch LinkRecovery.unsent(openedRoomID: room?.uuidString) {
+        case .reconnect(let id):
+            guard let uuid = UUID(uuidString: id) else {
+                showBlindNotice(LinkRecovery.droppedBeforeSend)
+                return
+            }
+            if session.knowsPeripheral(uuid) {
+                deferredFrames = frames
+                deferredSpacing = spacingMilliseconds
+                deferredRoomID = uuid
+                statusLine = "Link dropped. Reconnecting to send."
+                DeskLog.link("state=reconnect-to-send device=\(uuid.uuidString)")
+                connectSilently(uuid)
+            } else {
+                deferredFrames = []
+                deferredSpacing = 0
+                deferredRoomID = nil
+                showBlindNotice(LinkRecovery.droppedBeforeSend)
+            }
+        case .stuck(let message):
+            deferredFrames = []
+            deferredSpacing = 0
+            deferredRoomID = nil
+            showBlindNotice(message)
         }
     }
 
@@ -492,6 +590,8 @@ final class AppModel {
         resetControls(for: id)
         statusLine = text
         log(kind: "disconnect", deviceID: id.uuidString, message: text)
+        DeskLog.link("state=disconnected device=\(id.uuidString)")
+        noteWriteCharacteristic(present: false, device: id.uuidString)
         scheduleReconnect()
     }
 
@@ -530,7 +630,15 @@ final class AppModel {
         statusLine = message
     }
 
-    func logValue(id _: String, uuid: String, data: Data?, error _: String?, kind _: String) {
+    func logValue(id _: String, uuid: String, data: Data?, error: String?, kind _: String) {
+        if let short = PersonifyVendor.shortIdentifier(uuid) {
+            let device = connectedDeviceID?.uuidString ?? openedRoomID?.uuidString ?? "none"
+            if let data, let line = LiveReadLog.line(shortUUID: short, data: data) {
+                DeskLog.liveRead(device: device, line: line)
+            } else if let error {
+                DeskLog.read.error("read \(short, privacy: .public) device=\(device, privacy: .public) error=\(error, privacy: .public)")
+            }
+        }
         guard let data, let connectedDeviceID else { return }
         let previous = latestValues[connectedDeviceID]?[uuid]
         var values = latestValues[connectedDeviceID] ?? [:]
@@ -603,9 +711,14 @@ final class AppModel {
             noteRoomFailure("Choose a room first. Nothing was sent.")
             return
         }
+        if connectedDeviceID == target, let characteristic = writeCharacteristic, !session.knowsWritableCharacteristic(characteristic.id) {
+            recoverUnsentWrite(frames, spacingMilliseconds: spacingMilliseconds)
+            return
+        }
         guard connectedDeviceID == target, let characteristic = writeCharacteristic else {
             deferredFrames = frames
             deferredSpacing = spacingMilliseconds
+            deferredRoomID = target
             let waiting = connectedDeviceID == target
                 ? "Finding 00000004 on \(deviceName(target)). This command stays queued until the control appears."
                 : "Not connected to \(deviceName(target)). Connect, then this command can be sent."
@@ -628,10 +741,17 @@ final class AppModel {
     func flushDeferredWrite() {
         if writeCharacteristic != nil { clearRoomError() }
         guard !deferredFrames.isEmpty, writeCharacteristic != nil, connectedDeviceID == openedRoomID else { return }
+        if let deferredRoomID, deferredRoomID != openedRoomID {
+            deferredFrames = []
+            deferredSpacing = 0
+            deferredRoomID = nil
+            return
+        }
         let frames = deferredFrames
         let spacing = deferredSpacing
         deferredFrames = []
         deferredSpacing = 0
+        deferredRoomID = nil
         proposeFrames(frames, spacingMilliseconds: spacing)
     }
 
@@ -640,6 +760,7 @@ final class AppModel {
         statusLine = message
         deferredFrames = []
         deferredSpacing = 0
+        deferredRoomID = nil
     }
 
     func reportRoomError(_ message: String) {
@@ -871,6 +992,14 @@ final class AppModel {
         if openedRoomID != id {
             blindTarget = BlindSequence.allTarget
             blindNotice = nil
+            let cleared = PendingRoomSend(
+                roomID: openedRoomID?.uuidString,
+                frames: deferredFrames,
+                spacingMilliseconds: deferredSpacing
+            ).cleared(forRoomChangeTo: id.uuidString)
+            deferredFrames = cleared.frames
+            deferredSpacing = cleared.spacingMilliseconds
+            deferredRoomID = nil
         }
         roomList.select(id.uuidString, name: device.displayName)
         saveRoomList()
@@ -929,6 +1058,16 @@ final class AppModel {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(700))
             guard self.connectedDeviceID == nil, self.connectingDeviceID == nil, !self.showingConnectSheet else { return }
+            if let opened = self.openedRoomID,
+               LinkRecovery.shouldReconnectOpenedRoom(
+                   openedRoomID: opened.uuidString,
+                   connectedID: nil,
+                   connectingID: nil,
+                   peripheralKnown: self.session.knowsPeripheral(opened)
+               ) {
+                self.connectSilently(opened)
+                return
+            }
             self.considerAutoConnect()
         }
     }
@@ -1063,11 +1202,12 @@ final class AppModel {
     }
 
     func setBlindQuick(_ percent: Double) {
+        let commanded = PersonifyWrite.quickClosedPercent(percent)
         let target = activeBlindTarget()
         if target == BlindSequence.allTarget {
-            setBlindPreset(number: nil, percent: percent)
+            setBlindPreset(number: nil, percent: commanded)
         } else {
-            setBlindPreset(number: target, percent: percent)
+            setBlindPreset(number: target, percent: commanded)
         }
         blindTarget = BlindSequence.targetAfterQuickAction(blindTarget)
     }

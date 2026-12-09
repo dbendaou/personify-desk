@@ -14,6 +14,7 @@ enum DeskLog {
     static let connection = os.Logger(subsystem: subsystem, category: "connection")
     static let session = os.Logger(subsystem: subsystem, category: "session")
     static let room = os.Logger(subsystem: subsystem, category: "room")
+    static let read = os.Logger(subsystem: subsystem, category: "read")
 
     static func logger(for kind: String) -> os.Logger {
         switch kind {
@@ -58,5 +59,13 @@ enum DeskLog {
 
     private static func groupText(_ data: Data) -> String {
         PersonifyWrite.blindGroup(of: data).map(String.init) ?? "none"
+    }
+
+    static func link(_ line: String) {
+        connection.notice("\(line, privacy: .public)")
+    }
+
+    static func liveRead(device: String, line: String) {
+        read.notice("\(line, privacy: .public) device=\(device, privacy: .public)")
     }
 }
