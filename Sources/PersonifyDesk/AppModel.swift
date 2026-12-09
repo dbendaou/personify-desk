@@ -741,7 +741,7 @@ final class AppModel {
     func flushDeferredWrite() {
         if writeCharacteristic != nil { clearRoomError() }
         guard !deferredFrames.isEmpty, writeCharacteristic != nil, connectedDeviceID == openedRoomID else { return }
-        if let deferredRoomID, deferredRoomID != openedRoomID {
+        if let queuedRoom = deferredRoomID, queuedRoom != openedRoomID {
             deferredFrames = []
             deferredSpacing = 0
             deferredRoomID = nil
